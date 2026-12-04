@@ -186,12 +186,9 @@ struct ServerRow: Codable, Equatable, Identifiable {
     let name: String
     let flag: String?
     let latency: Double?
-    let selected: Bool
 
     var displayName: String {
-        guard let flag, name.first.map(String.init) == flag else { return name }
-        let title = name.dropFirst().drop(while: { $0.isWhitespace || $0 == "," })
-        return title.isEmpty ? name : String(title)
+        serverDisplayName(name, flag: flag)
     }
 }
 
@@ -209,6 +206,28 @@ private func serverFlag(in labels: [String]) -> String? {
                 (0xE0020...0xE007E).contains($0.value)
             }
         if regionalIndicators || subdivision { return String(first) }
+    }
+    return nil
+}
+
+private func serverDisplayName(_ name: String, flag: String?) -> String {
+    guard let flag, name.first.map(String.init) == flag else { return name }
+    let title = name.dropFirst().drop(while: { $0.isWhitespace || $0 == "," })
+    return title.isEmpty ? name : String(title)
+}
+
+private func activeServerID(in rows: [ServerRow], matching labels: [String]) -> String? {
+    func key(_ name: String) -> String {
+        normalize(name).split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    }
+
+    for label in labels {
+        let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        let flag = serverFlag(in: [trimmed])
+        let name = key(serverDisplayName(trimmed, flag: flag))
+        guard !name.isEmpty else { continue }
+        let matches = rows.filter { (flag == nil || $0.flag == flag) && key($0.displayName) == name }
+        if matches.count == 1 { return matches.first?.id }
     }
     return nil
 }
@@ -265,7 +284,6 @@ private struct AXNode {
     let role: String
     let identifier: String
     let strings: [String]
-    let selected: Bool
     var end: Int
 }
 
@@ -332,9 +350,8 @@ final class IncyBridge {
                 if !value.isEmpty && !strings.contains(value) { strings.append(value) }
             }
             let index = nodes.count
-            let selected = rowRoles.contains(role) && ((attribute(element, "AXSelected") as? Bool) == true)
             nodes.append(AXNode(element: element, path: path, role: role, identifier: identifier,
-                                strings: strings, selected: selected, end: index + 1))
+                                strings: strings, end: index + 1))
             var children = axChildren(element)
             if children.isEmpty && (role == "AXList" || role == "AXTable" || role == "AXOutline") {
                 children = (attribute(element, "AXRows") as? [AXUIElement]) ?? []
@@ -379,11 +396,11 @@ final class IncyBridge {
         var container: String { String(node.path.prefix(whileDroppingLastComponent: "/")) }
     }
 
-    func servers(waitForControls: Bool = false) throws -> (rows: [ServerRow], liveCheck: Double?) {
+    func servers(waitForControls: Bool = false) throws -> (rows: [ServerRow], liveCheck: Double?, activeID: String?) {
         try waitForINCY(waitForControls) { try readServerRows() }
     }
 
-    private func readServerRows() throws -> (rows: [ServerRow], liveCheck: Double?) {
+    private func readServerRows() throws -> (rows: [ServerRow], liveCheck: Double?, activeID: String?) {
         let nodes = try snapshot()
         elements.removeAll(keepingCapacity: true)
         var candidates: [Candidate] = []
@@ -413,7 +430,7 @@ final class IncyBridge {
             // SwiftUI can expose both a row and a nested button for the same server.
             if let last = rows.last, item.node.path.hasPrefix(last.id + "/"), last.name == item.name { continue }
             let row = ServerRow(id: item.node.path, name: item.name, flag: item.flag,
-                                latency: item.delay, selected: item.node.selected)
+                                latency: item.delay)
             rows.append(row)
             elements[row.id] = (row.name, item.node.element)
         }
@@ -430,7 +447,26 @@ final class IncyBridge {
                     .prefix(12).flatMap(\.strings).compactMap(latency).first
             }
         }
-        return (rows, result)
+        return (rows, result, activeServerID(in: rows, matching: activeServerLabels(in: nodes)))
+    }
+
+    private func activeServerLabels(in nodes: [AXNode]) -> [String] {
+        func nextLabel(after node: AXNode) -> [String] {
+            guard nodes.indices.contains(node.end) else { return [] }
+            let next = nodes[node.end]
+            guard next.role == "AXStaticText",
+                  node.path.prefix(whileDroppingLastComponent: "/") == next.path.prefix(whileDroppingLastComponent: "/")
+            else { return [] }
+            return next.strings
+        }
+
+        let statusNames: Set<String> = ["подключено", "connected"]
+        let statusLabels = nodes.filter { node in
+            node.role == "AXStaticText" && node.strings.map(normalize).contains(where: statusNames.contains)
+        }.flatMap(nextLabel)
+        let shieldLabels = nodes.filter { IncyAction.toggle.matchesControl(role: $0.role, identifier: $0.identifier) }
+            .flatMap(nextLabel)
+        return statusLabels + shieldLabels
     }
 
     func select(_ row: ServerRow, saved: Bool, waitForControls: Bool) throws {
@@ -618,6 +654,7 @@ final class MenuModel: ObservableObject {
     @Published var state = TunnelState.unknown
     @Published private(set) var rows: [ServerRow]
     @Published private(set) var showingSavedRows: Bool
+    @Published var connectedServerID: String?
     @Published var liveCheck: Double?
     @Published var message = ""
     @Published var busy = false
@@ -633,9 +670,10 @@ final class MenuModel: ObservableObject {
         showingSavedRows = !cached.isEmpty
     }
 
-    func showLiveServers(_ rows: [ServerRow], liveCheck: Double?) {
+    func showLiveServers(_ rows: [ServerRow], liveCheck: Double?, activeID: String?) {
         self.rows = rows
         self.liveCheck = liveCheck
+        connectedServerID = state == .connected ? activeID : nil
         showingSavedRows = false
         if rows != savedRows, let data = try? JSONEncoder().encode(rows) {
             savedRows = rows
@@ -646,6 +684,7 @@ final class MenuModel: ObservableObject {
     func showSavedServers() {
         rows = savedRows
         liveCheck = nil
+        connectedServerID = nil
         showingSavedRows = !savedRows.isEmpty
     }
 
@@ -738,10 +777,12 @@ struct MenuPanel: View {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: rowSpacing) {
                         ForEach(model.displayedRows) { row in
+                            let connected = model.state == .connected && model.connectedServerID == row.id
                             Button { select(row) } label: {
                                 HStack(spacing: 9) {
-                                    Image(systemName: row.selected ? "checkmark.circle.fill" : "circle")
-                                        .foregroundStyle(row.selected ? Color.accentColor : Color.secondary)
+                                    Image(systemName: connected ? "checkmark.circle.fill" : "circle")
+                                        .foregroundStyle(connected ? Color.green : Color.secondary)
+                                        .accessibilityHidden(true)
                                     Text(row.flag ?? "")
                                         .font(.system(size: 16))
                                         .frame(width: 22)
@@ -763,6 +804,7 @@ struct MenuPanel: View {
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
+                            .accessibilityValue(connected ? "Подключён" : "")
                             .help(row.displayName)
                             .disabled(model.busy)
                         }
@@ -955,7 +997,10 @@ final class MenuController: NSObject, NSApplicationDelegate {
             setState(state)
             model.busy = false
             model.needsAccess = !AXIsProcessTrusted()
-            guard let error else { return }
+            guard let error else {
+                if state == .connected && panel.isVisible { reload() }
+                return
+            }
             model.message = error.localizedDescription
             item.button?.toolTip = error.localizedDescription
             if !panel.isVisible, let button = item.button {
@@ -1041,6 +1086,7 @@ final class MenuController: NSObject, NSApplicationDelegate {
 
     private func setState(_ state: TunnelState) {
         model.state = state
+        if state != .connected { model.connectedServerID = nil }
         let image = NSImage(systemSymbolName: state.symbol, accessibilityDescription: state.rawValue)
         image?.isTemplate = true
         item.button?.image = image?.withSymbolConfiguration(.init(pointSize: 16, weight: .semibold))
@@ -1142,7 +1188,7 @@ final class MenuController: NSObject, NSApplicationDelegate {
                 self.model.needsAccess = !AXIsProcessTrusted()
                 switch result {
                 case .success(let snapshot):
-                    self.model.showLiveServers(snapshot.rows, liveCheck: snapshot.liveCheck)
+                    self.model.showLiveServers(snapshot.rows, liveCheck: snapshot.liveCheck, activeID: snapshot.activeID)
                 case .failure(let error):
                     self.model.showSavedServers()
                     if self.model.message.isEmpty { self.model.message = error.localizedDescription }
@@ -1188,15 +1234,24 @@ if CommandLine.arguments.contains("--self-test") {
     precondition(serverFlag(in: ["Резерв", "🇩🇪, Резерв · WS"]) == "🇩🇪")
     precondition(serverFlag(in: ["🇪🇺📱 LTE · По пингу"]) == "🇪🇺")
     precondition(serverFlag(in: ["Нидерланды №1 · TCP"]) == nil)
-    let flaggedServer = ServerRow(id: "1", name: "🇪🇺📱 LTE · По пингу", flag: "🇪🇺", latency: 27, selected: false)
+    let flaggedServer = ServerRow(id: "1", name: "🇪🇺📱 LTE · По пингу", flag: "🇪🇺", latency: 27)
     precondition(flaggedServer.displayName == "📱 LTE · По пингу")
+    precondition(activeServerID(in: [flaggedServer], matching: ["🇪🇺 📱 LTE · По пингу"]) == flaggedServer.id)
+    precondition(activeServerID(in: [flaggedServer], matching: ["🇩🇪 📱 LTE · По пингу"]) == nil)
+    precondition(activeServerID(in: [flaggedServer, flaggedServer], matching: ["📱 LTE · По пингу"]) == nil)
     let testSuite = "local.incy-menu.status.self-test.\(UUID().uuidString)"
     let testDefaults = UserDefaults(suiteName: testSuite)!
     let testModel = MenuModel(defaults: testDefaults)
-    testModel.showLiveServers([flaggedServer], liveCheck: 20)
+    testModel.state = .connected
+    testModel.showLiveServers([flaggedServer], liveCheck: 20, activeID: flaggedServer.id)
     precondition(!testModel.showingSavedRows && testModel.liveCheck == 20)
+    precondition(testModel.connectedServerID == flaggedServer.id)
     testModel.showSavedServers()
     precondition(testModel.showingSavedRows && testModel.rows == [flaggedServer] && testModel.liveCheck == nil)
+    precondition(testModel.connectedServerID == nil)
+    testModel.state = .disconnected
+    testModel.showLiveServers([flaggedServer], liveCheck: nil, activeID: flaggedServer.id)
+    precondition(testModel.connectedServerID == nil)
     precondition(MenuModel(defaults: testDefaults).rows == [flaggedServer])
     testDefaults.removePersistentDomain(forName: testSuite)
     print("Самопроверка пройдена. Текущий статус профиля INCY: \(Tunnel().status().rawValue).")
